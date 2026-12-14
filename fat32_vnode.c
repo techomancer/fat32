@@ -849,10 +849,13 @@ fat32_delete_fdentry_chain(fat32fs_info_t *fsi, uint32_t dir_cluster, uint32_t o
 }
 
 /*
- * fat32_remove_common - Common logic for remove and rmdir
+ * fat32_remove_locked - Delete a directory entry and free its clusters
+ *
+ * The caller must hold dir_fv->fv_lock for update.  fat32_rename() calls
+ * this with the lock already held; mrlocks are not recursive.
  */
 static int
-fat32_remove_common(fat32fs_vnode_t *dir_fv, char *name, int is_dir, vnode_t *cdir, cred_t *cr)
+fat32_remove_locked(fat32fs_vnode_t *dir_fv, char *name, int is_dir, vnode_t *cdir)
 {
     fat32fs_vnode_t *fv;
     fat32fs_info_t *fsi = dir_fv->fv_fsi;
@@ -860,29 +863,15 @@ fat32_remove_common(fat32fs_vnode_t *dir_fv, char *name, int is_dir, vnode_t *cd
     uint32_t dir_cluster;
     uint32_t entry_offset;
 
-    /* Check for . and .. */
-    if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
-        return EINVAL;
-    }
-
-    /* Check access permissions on parent directory */
-    error = fat32_faccess(dir_fv, VWRITE | VEXEC, cr);
-    if (error) {
-        return error;
-    }
-
     /* Allocate temp vnode for lookup */
     fv = fat32_vnode_new(fsi);
     if (!fv) {
         return ENOMEM;
     }
 
-    mrupdate(&dir_fv->fv_lock);
-
     /* Find the entry */
     error = fat32_find_dirent(dir_fv, name, fv);
     if (error) {
-        mrunlock(&dir_fv->fv_lock);
         fat32_vnode_delete(fv);
         return error;
     }
@@ -890,7 +879,6 @@ fat32_remove_common(fat32fs_vnode_t *dir_fv, char *name, int is_dir, vnode_t *cd
     /* Check type match */
     if (is_dir) {
         if (fv->fv_type != VDIR) {
-            mrunlock(&dir_fv->fv_lock);
             fat32_vnode_delete(fv);
             return ENOTDIR;
         }
@@ -899,7 +887,6 @@ fat32_remove_common(fat32fs_vnode_t *dir_fv, char *name, int is_dir, vnode_t *cd
         if (cdir) {
             fat32fs_vnode_t *cdir_fv = VNODE_TO_FV(cdir);
             if (fv->fv_cluster == cdir_fv->fv_cluster) {
-                mrunlock(&dir_fv->fv_lock);
                 fat32_vnode_delete(fv);
                 return EINVAL;
             }
@@ -908,13 +895,11 @@ fat32_remove_common(fat32fs_vnode_t *dir_fv, char *name, int is_dir, vnode_t *cd
         /* Check if empty */
         error = fat32_dirempty(fv);
         if (error) {
-            mrunlock(&dir_fv->fv_lock);
             fat32_vnode_delete(fv);
             return error; /* ENOTEMPTY or other error */
         }
     } else {
         if (fv->fv_type == VDIR) {
-            mrunlock(&dir_fv->fv_lock);
             fat32_vnode_delete(fv);
             return EISDIR;
         }
@@ -929,20 +914,21 @@ fat32_remove_common(fat32fs_vnode_t *dir_fv, char *name, int is_dir, vnode_t *cd
 
     /* Validate parent cluster */
     if (dir_cluster == FAT32_CLUSTER_BAD) {
-        cmn_err(CE_WARN, "fat32_remove_common: invalid parent cluster");
+        cmn_err(CE_WARN, "fat32_remove_locked: invalid parent cluster");
+        fat32_vnode_delete(fv);
         return EINVAL;
     }
 
     error = fat32_delete_fdentry_chain(fsi, dir_cluster, entry_offset, fv->fv_dirsz);
     if (error) {
-        cmn_err(CE_WARN, "fat32_remove_common: failed to delete entries at offset %u", entry_offset);
+        cmn_err(CE_WARN, "fat32_remove_locked: failed to delete entries at offset %u", entry_offset);
     }
 
     /* Free clusters */
     if (fv->fv_cluster != 0) {
         error = fat32_free_clusters(fsi, fv->fv_cluster, 1);
         if (error) {
-            cmn_err(CE_WARN, "fat32_remove_common: failed to free clusters starting at %u", fv->fv_cluster);
+            cmn_err(CE_WARN, "fat32_remove_locked: failed to free clusters starting at %u", fv->fv_cluster);
         }
     }
 
@@ -954,10 +940,35 @@ fat32_remove_common(fat32fs_vnode_t *dir_fv, char *name, int is_dir, vnode_t *cd
     fat32_check_dir_integrity(dir_fv);
 #endif
 
-    mrunlock(&dir_fv->fv_lock);
     fat32_vnode_delete(fv);
 
     return 0;
+}
+
+/*
+ * fat32_remove_common - Common logic for remove and rmdir
+ */
+static int
+fat32_remove_common(fat32fs_vnode_t *dir_fv, char *name, int is_dir, vnode_t *cdir, cred_t *cr)
+{
+    int error;
+
+    /* Check for . and .. */
+    if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+        return EINVAL;
+    }
+
+    /* Check access permissions on parent directory */
+    error = fat32_faccess(dir_fv, VWRITE | VEXEC, cr);
+    if (error) {
+        return error;
+    }
+
+    mrupdate(&dir_fv->fv_lock);
+    error = fat32_remove_locked(dir_fv, name, is_dir, cdir);
+    mrunlock(&dir_fv->fv_lock);
+
+    return error;
 }
 
 static int
@@ -1010,16 +1021,28 @@ fat32_rename(bhv_desc_t *bdp, char *snm, vnode_t *tdvp, char *tnm, struct pathna
     /* Lookup target */
     target_fv = fat32_vnode_new(sdvp->fv_fsi);
     error = fat32_find_dirent(tdvp_fv, tnm, target_fv);
+    if (error == 0 && same_dir && target_fv->fv_diroff == fv->fv_diroff) {
+        /*
+         * Names are compared case-insensitively, so a rename that only
+         * changes case finds the source itself.  Nothing to remove.
+         */
+        error = ENOENT;
+    }
     if (error == 0) {
         /* Target exists - remove it */
         if (target_fv->fv_type == VDIR) {
              if (target_fv->fv_type != fv->fv_type) { error = EISDIR; goto out; }
-             if (!fat32_dirempty(target_fv)) { error = EEXIST; goto out; }
+             error = fat32_dirempty(target_fv);
+             if (error) goto out;
         } else {
              if (fv->fv_type == VDIR) { error = ENOTDIR; goto out; }
         }
-        
-        error = fat32_remove_common(tdvp_fv, tnm, (target_fv->fv_type == VDIR), NULL, cr);
+
+        error = fat32_faccess(tdvp_fv, VWRITE | VEXEC, cr);
+        if (error) goto out;
+
+        /* The target directory is already locked for update */
+        error = fat32_remove_locked(tdvp_fv, tnm, (target_fv->fv_type == VDIR), NULL);
         if (error) goto out;
     } else if (error != ENOENT) {
         goto out;
