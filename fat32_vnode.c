@@ -100,7 +100,9 @@ fat32_read(bhv_desc_t *bdp, struct uio *uiop, int ioflag, cred_t *cr, struct fli
 
     /* Discard reads beyond EOF */
     if (file_offset >= file_size) {
+#ifdef FAT32_DBG_RW
         cmn_err(CE_NOTE, "fat32_read: offset beyond EOF, nothing to read");
+#endif
         mraccunlock(&fv->fv_lock);
         return 0;
     }
@@ -109,7 +111,9 @@ fat32_read(bhv_desc_t *bdp, struct uio *uiop, int ioflag, cred_t *cr, struct fli
     remaining = uiop->uio_resid;
     if (file_offset + remaining > file_size) {
         remaining = file_size - file_offset;
+#ifdef FAT32_DBG_RW
         cmn_err(CE_NOTE, "fat32_read: clipping read to %d bytes", (int)remaining);
+#endif
     }
 
     if (remaining == 0) {
@@ -312,11 +316,12 @@ fat32_write(bhv_desc_t *bdp, struct uio *uiop, int ioflag, cred_t *cr, struct fl
 
         /* Update file size after every write to handle partial writes */
         if (uiop->uio_offset > fv->fv_size) {
-            off_t old_size = fv->fv_size;
+#ifdef FAT32_DBG_RW
+            cmn_err(CE_NOTE, "fat32_write: file size updated from %lld to %lld",
+                    (long long)fv->fv_size, (long long)uiop->uio_offset);
+#endif
             fv->fv_size = uiop->uio_offset;
             fv->fv_flags |= FV_SIZE_DIRTY;
-            cmn_err(CE_NOTE, "fat32_write: file size updated from %lld to %lld",
-                    (long long)old_size, (long long)fv->fv_size);
         }
 
         remaining -= bytes_to_copy;
