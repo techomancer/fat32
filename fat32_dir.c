@@ -1114,6 +1114,11 @@ fat32_create_fdentry(fat32fs_vnode_t *dir_fv, fat32fs_vnode_t *fv, char *name, i
     WLE16((uint16_t)(start_cluster >> 16), d83.first_cluster_hi);
     WLE16((uint16_t)(start_cluster & 0xFFFF), d83.first_cluster_lo);
 
+    /* A rename must keep the file size (directories have size 0) */
+    if (flags & FAT32_CRE_RENAME) {
+        WLE32(fv->fv_size, d83.file_size);
+    }
+
     /* Write entries */
 #ifdef FAT32_DBG_DIRENT
     cmn_err(CE_NOTE, "fat32_create_fdentry: writing entry (short=%d)", is_short);
